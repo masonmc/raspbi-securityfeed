@@ -188,7 +188,7 @@
     grid.style.gridTemplateColumns = isAll ? '' : `repeat(${layout.cols}, minmax(0, 1fr))`;
     grid.style.gridTemplateRows    = isAll ? '' : `repeat(${layout.rows}, minmax(0, 1fr))`;
 
-    // Place + show/hide (streams stay connected so switching is instant)
+    // Place + show/hide (syncStreams connects only what's shown)
     for (const id of Object.keys(CAMS)) {
       const el = document.getElementById(id);
       const tile = isAll ? null : layout.tiles.find(t => t.id === id);
@@ -215,6 +215,8 @@
         labels.push(l);
       }
     }
+
+    syncStreams();
   }
   window.addEventListener('hashchange', applyView);
 
@@ -288,77 +290,239 @@
   }, PAGE_REFRESH_MS);
 
   // ---------- Streams ----------
-  // The Pi's own kiosk (opened at 127.0.0.1) can't decode the full-res main
-  // streams, so it uses each camera's low-res "<cam>_sub" go2rtc stream.
-  // Force either way on any machine with ?lite or ?full.
+  // Multi-camera views use each camera's low-res "<cam>_sub" go2rtc stream; a
+  // single full-screen camera switches to its full-res main stream. Cameras not
+  // on screen are disconnected, so the Pi only sends what's being watched.
+  // The Pi's own kiosk (opened at 127.0.0.1) can't decode the full-res streams
+  // at all, so it always uses the sub streams. Force either way with ?lite or ?full.
+  //
+  // Video normally arrives over WebRTC (UDP), but some networks (e.g. a VPN
+  // that only passes the page's own TCP traffic) block that. If a WebRTC
+  // connection can't be made, the page switches to go2rtc's WebSocket stream,
+  // which rides the same connection as the page itself. Force it with ?ws.
   const params = new URLSearchParams(location.search);
-  const LITE = params.has('lite') ||
-    (!params.has('full') && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname));
+  const MODE = params.has('full') ? 'full'
+    : params.has('lite') || ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname) ? 'lite'
+    : 'auto';
   const RETRY_MS = 5000;
+  const SWAP_TIMEOUT_MS = 5000; // show a new stream after this long even if no frame decoded yet
+  const WEBRTC_TIMEOUT_MS = 6000; // after go2rtc answers, give up on WebRTC if it isn't connected by then
+  let preferWs = params.has('ws'); // set for the whole page once WebRTC fails to connect
 
-  async function pickSources() {
-    const src = Object.fromEntries(Object.keys(CAMS).map(id => [id, id]));
-    if (!LITE) return src;
+  let subs = null; // camId -> sub stream name, once /api/streams has been read
+
+  async function findSubStreams() {
+    const found = {};
     try {
       const known = await (await fetch('/api/streams')).json();
-      for (const id of Object.keys(CAMS)) if (known[id + '_sub']) src[id] = id + '_sub';
+      for (const id of Object.keys(CAMS)) if (known[id + '_sub']) found[id] = id + '_sub';
     } catch (err) {
       console.error('Could not list streams; using main streams:', err);
     }
-    return src;
+    return found;
   }
 
-  // Connects one camera and reconnects whenever the connection drops
-  // (e.g. go2rtc restarts or a camera reboots).
-  function startStream(camId, src) {
-    let pc, retryTimer;
-    const retry = () => {
-      if (retryTimer) return;
-      try { pc && pc.close(); } catch (_) {}
-      retryTimer = setTimeout(() => { retryTimer = null; connect(); }, RETRY_MS);
-    };
+  // Video codecs this browser can play from go2rtc's fMP4 WebSocket stream.
+  // Only video is requested; the page is muted anyway.
+  const MSE_CODECS = ['avc1.640029', 'avc1.64002A', 'avc1.640033', 'hvc1.1.6.L153.B0']
+    .filter(c => window.MediaSource && MediaSource.isTypeSupported(`video/mp4; codecs="${c}"`))
+    .join(',');
 
-    async function connect() {
+  // One camera's connection. set(src) switches it to another go2rtc stream, or
+  // disconnects it with set(null). A connection is { close() }; for WebRTC the
+  // old stream stays on screen until the new one has a frame (no black flash).
+  class Feed {
+    constructor(id) {
+      this.id = id;
+      this.el = document.getElementById(id);
+      this.src = null;
+      this.conn = null;    // newest connection
+      this.showing = null; // connection whose video is on screen
+      this.retryTimer = null;
+    }
+
+    set(src) {
+      if (src === this.src) return;
+      this.src = src;
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      if (src) { this.connect(); return; }
+      this.conn && this.conn.close();
+      this.showing && this.showing.close();
+      this.conn = this.showing = null;
+    }
+
+    retry(conn) {
+      if (conn !== this.conn || this.retryTimer) return;
+      conn.close();
+      if (conn === this.showing) this.showing = null;
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (this.src) this.connect();
+      }, RETRY_MS);
+    }
+
+    // Put conn's video on screen (via attach) and drop the previous one
+    show(conn, attach) {
+      if (conn !== this.conn || conn === this.showing) return;
+      attach();
+      this.showing && this.showing.close();
+      this.showing = conn;
+    }
+
+    connect() {
+      if (this.conn && this.conn !== this.showing) this.conn.close(); // abandon a switch in progress
+      if (preferWs) this.connectWs(); else this.connectRtc();
+    }
+
+    async connectRtc() {
+      const src = this.src;
+      const pc = new RTCPeerConnection();
+      const conn = { close: () => { try { pc.close(); } catch (_) {} } };
+      this.conn = conn;
+      const attach = (stream) => () => {
+        this.el.removeAttribute('src');
+        this.el.srcObject = stream;
+      };
+
+      pc.ontrack = (event) => {
+        const stream = event.streams[0];
+        if (!stream) return;
+        if (!this.showing) { this.show(conn, attach(stream)); return; }
+        // Decode off-screen first, then swap in
+        const probe = document.createElement('video');
+        probe.muted = true;
+        probe.playsInline = true;
+        probe.srcObject = stream;
+        const swap = () => { probe.srcObject = null; this.show(conn, attach(stream)); };
+        probe.addEventListener('loadeddata', swap, { once: true });
+        setTimeout(swap, SWAP_TIMEOUT_MS);
+        probe.play().catch(() => {});
+      };
+      pc.onconnectionstatechange = () => {
+        const state = pc.connectionState;
+        if (state === 'failed' || state === 'closed') this.retry(conn);
+        if (state === 'disconnected') {
+          // Often recovers by itself; give it a moment before reconnecting
+          setTimeout(() => { if (pc.connectionState !== 'connected') this.retry(conn); }, RETRY_MS);
+        }
+      };
+
       try {
-        pc = new RTCPeerConnection();
-        pc.ontrack = (event) => {
-          const el = document.getElementById(camId);
-          if (el && event.streams[0]) el.srcObject = event.streams[0];
-        };
-        pc.onconnectionstatechange = () => {
-          const state = pc.connectionState;
-          if (state === 'failed' || state === 'closed') retry();
-          if (state === 'disconnected') {
-            // Often recovers by itself; give it a moment before reconnecting
-            const thisPc = pc;
-            setTimeout(() => { if (thisPc === pc && pc.connectionState !== 'connected') retry(); }, RETRY_MS);
-          }
-        };
         pc.addTransceiver('video', { direction: 'recvonly' });
-
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-
         const response = await fetch(`/api/webrtc?src=${encodeURIComponent(src)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/sdp' },
           body: offer.sdp
         });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}: ${(await response.text()).trim()}`);
         await pc.setRemoteDescription({ type: 'answer', sdp: await response.text() });
       } catch (err) {
-        console.error(`Failed to connect ${camId} (${src}):`, err);
-        retry();
+        if (conn !== this.conn) return; // superseded while connecting
+        console.error(`Failed to connect ${this.id} (${src}):`, err);
+        this.retry(conn);
+        return;
       }
+
+      // go2rtc answered, so the camera is up; if the video still can't get
+      // through, the network is blocking WebRTC. Switch the page to WebSocket.
+      setTimeout(() => {
+        if (conn !== this.conn || pc.connectionState === 'connected') return;
+        console.warn(`${this.id}: WebRTC did not connect; using WebSocket streams from now on`);
+        preferWs = true;
+        conn.close();
+        this.connect();
+      }, WEBRTC_TIMEOUT_MS);
     }
 
-    connect();
+    // go2rtc's WebSocket stream: fragmented MP4 fed into a MediaSource
+    connectWs() {
+      const src = this.src;
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${proto}://${location.host}/api/ws?src=${encodeURIComponent(src)}`);
+      ws.binaryType = 'arraybuffer';
+      let closed = false;
+      const conn = { close: () => { closed = true; try { ws.close(); } catch (_) {} } };
+      this.conn = conn;
+
+      const ms = new MediaSource();
+      const url = URL.createObjectURL(ms);
+      let sb = null;
+      let queue = [];
+
+      // Append queued data; when idle, trim old video and stay near the live edge
+      const pump = () => {
+        if (!sb || sb.updating || closed) return;
+        try {
+          if (queue.length) {
+            const total = queue.reduce((n, b) => n + b.byteLength, 0);
+            const data = new Uint8Array(total);
+            let off = 0;
+            for (const b of queue) { data.set(new Uint8Array(b), off); off += b.byteLength; }
+            queue = [];
+            sb.appendBuffer(data);
+          } else if (sb.buffered.length) {
+            const start = sb.buffered.start(0);
+            const end = sb.buffered.end(sb.buffered.length - 1);
+            if (end - start > 30) sb.remove(start, end - 10);
+            else if (conn === this.showing && end - this.el.currentTime > 2) this.el.currentTime = end - 0.3;
+          }
+        } catch (err) {
+          console.error(`${this.id} (${src}) WebSocket playback error:`, err);
+          this.retry(conn);
+        }
+      };
+
+      ms.addEventListener('sourceopen', () => {
+        URL.revokeObjectURL(url);
+        const request = () => ws.send(JSON.stringify({ type: 'mse', value: MSE_CODECS }));
+        if (ws.readyState === WebSocket.OPEN) request();
+        else ws.addEventListener('open', request, { once: true });
+      }, { once: true });
+
+      ws.onmessage = (ev) => {
+        if (closed) return;
+        if (typeof ev.data !== 'string') { queue.push(ev.data); pump(); return; }
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'mse') {
+          sb = ms.addSourceBuffer(msg.value);
+          sb.mode = 'segments';
+          sb.addEventListener('updateend', pump);
+          pump();
+        } else if (msg.type === 'error') {
+          console.error(`Failed to connect ${this.id} (${src}) over WebSocket:`, msg.value);
+          this.retry(conn);
+        }
+      };
+      ws.onclose = () => { if (!closed) this.retry(conn); };
+
+      this.show(conn, () => {
+        this.el.srcObject = null;
+        this.el.src = url;
+        this.el.play().catch(() => {});
+      });
+    }
+  }
+
+  const feeds = Object.fromEntries(Object.keys(CAMS).map(id => [id, new Feed(id)]));
+
+  // Connect what the current view shows, at the right resolution
+  function syncStreams() {
+    if (!subs) return;
+    const view = viewFor(currentViewName());
+    const shown = view === GROUPS.all
+      ? Object.keys(CAMS)
+      : view.rows.flat().map(e => (typeof e === 'string' ? e : e[0]));
+    const hiRes = MODE === 'full' || (MODE === 'auto' && shown.length === 1);
+    for (const id of Object.keys(CAMS)) {
+      feeds[id].set(!shown.includes(id) ? null : hiRes ? id : (subs[id] || id));
+    }
   }
 
   applyView();
-  pickSources().then(src => {
-    for (const id of Object.keys(CAMS)) startStream(id, src[id]);
-  });
+  findSubStreams().then(found => { subs = found; syncStreams(); });
 </script>
 </body>
 </html>
