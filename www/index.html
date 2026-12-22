@@ -697,12 +697,17 @@
     heldKeys.clear();
     stopMove();
     ptzCam = cam;
-    ptzEl.classList.toggle('on', !!cam);
+    // Controls show once the camera has answered (an offline camera gets none)
+    ptzEl.classList.toggle('on', !!cam && !!ptzCams[cam].zoom);
     if (!cam) return;
-    showZoom(ptzCams[cam].zoom);
-    // The camera may have been zoomed elsewhere (e.g. the Reolink app)
+    if (ptzCams[cam].zoom) showZoom(ptzCams[cam].zoom);
+    // Read the zoom each time: it may have been changed elsewhere (e.g. the Reolink app)
     fetch(`${PTZ_URL}/cam/${cam}/zoom`).then(r => r.json()).then(z => {
-      if (ptzCam === cam && typeof z.pos === 'number') { ptzCams[cam].zoom = z; showZoom(z); syncStreams(); }
+      if (ptzCam !== cam || typeof z.pos !== 'number') return;
+      ptzCams[cam].zoom = z;
+      showZoom(z);
+      ptzEl.classList.add('on');
+      syncStreams();
     }).catch(() => {});
   }
 

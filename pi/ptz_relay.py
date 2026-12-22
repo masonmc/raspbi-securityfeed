@@ -6,7 +6,7 @@ browser ever seeing a camera password. Camera addresses and logins are read
 from go2rtc's config (the stream with the camera's name). Only moving,
 stopping and zooming are allowed; nothing else is passed through.
 
-  GET  /cams                  -> {"front": {"zoom": {"min", "max", "pos"}}, ...}
+  GET  /cams                  -> {"front": {}, ...}  (configured cameras; doesn't contact them)
   GET  /cam/<name>/zoom       -> {"min", "max", "pos"}
   POST /cam/<name>/move       {"op": "Left"|"Right"|"Up"|"Down"|"LeftUp"|..., "speed": 1-64}
   POST /cam/<name>/stop
@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 GO2RTC_CONFIG = '/etc/go2rtc.yaml'
-PTZ_CAMS = ('front', 'garageOut')
+PTZ_CAMS = ('front', 'garageOut', 'side')
 PORT = 1985
 PAGE_PORT = '1984'     # only pages served by go2rtc may call this (blocks other websites)
 MOVE_TIMEOUT = 1.0     # seconds a move lasts without being re-sent
@@ -193,13 +193,8 @@ class Handler(BaseHTTPRequestHandler):
         cam, action = self._route()
         try:
             if action == 'cams':
-                out = {}
-                for name, c in CAMS.items():
-                    try:
-                        out[name] = {'zoom': c.zoom()}
-                    except CameraError as e:
-                        print(f'{name}: {e}', flush=True)
-                return self._send(200, out)
+                # Just the list: an offline camera would stall this for seconds
+                return self._send(200, {name: {} for name in CAMS})
             if cam and action == 'zoom':
                 return self._send(200, cam.zoom())
         except CameraError as e:
