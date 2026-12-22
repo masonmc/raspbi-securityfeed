@@ -1,0 +1,13 @@
+[Unit]
+Description=PTZ relay for the security grid (pan/tilt/zoom for Reolink cameras)
+After=network-online.target go2rtc.service
+Wants=network-online.target
+
+[Service]
+User=mason
+ExecStart=/usr/bin/python3 /home/mason/ptz-relay/ptz_relay.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

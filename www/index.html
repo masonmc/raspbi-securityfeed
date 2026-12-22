@@ -72,10 +72,57 @@
       pointer-events: none;
     }
     body.active .label { opacity: 1; }
+
+    /* Pan/tilt/zoom controls: on a full-screen PTZ camera, while the mouse is active */
+    #ptz {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      display: none;
+      align-items: center;
+      gap: 10px;
+      padding: 8px;
+      background: rgba(20, 20, 20, 0.72);
+      backdrop-filter: blur(6px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      color: #ddd;
+      font: 14px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s;
+      user-select: none;
+      touch-action: none;
+      z-index: 10;
+    }
+    #ptz.on { display: flex; }
+    body.active #ptz { opacity: 1; pointer-events: auto; }
+    .dpad { display: grid; grid-template-columns: repeat(3, 36px); grid-template-rows: repeat(3, 36px); gap: 3px; }
+    .dpad button {
+      background: rgba(255, 255, 255, 0.08);
+      border: 0;
+      border-radius: 6px;
+      color: #ddd;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .dpad button:hover { background: rgba(255, 255, 255, 0.16); color: white; }
+    .dpad button.held { background: rgba(255, 255, 255, 0.34); color: white; }
+    .zoom { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+    .zoom input { writing-mode: vertical-lr; direction: rtl; height: 96px; width: 20px; accent-color: #ddd; cursor: pointer; }
   </style>
 </head>
 <body>
 <nav id="nav"></nav>
+
+<div id="ptz">
+  <div class="dpad" id="dpad"></div>
+  <div class="zoom" title="Zoom (or use the mouse wheel)">
+    <span>+</span>
+    <input type="range" id="zoom" min="0" max="1000" value="0" aria-label="Zoom">
+    <span>&minus;</span>
+  </div>
+</div>
 
 <div class="grid all" id="grid">
   <video id="garageOut" class="top-stream" autoplay playsinline muted></video>
@@ -217,6 +264,7 @@
     }
 
     syncStreams();
+    updatePtz();
   }
   window.addEventListener('hashchange', applyView);
 
@@ -310,12 +358,16 @@
   let preferWs = params.has('ws'); // set for the whole page once WebRTC fails to connect
 
   let subs = null; // camId -> sub stream name, once /api/streams has been read
+  // camId -> "<cam>_tele" stream: a second, zooming lens (Reolink TrackMix). Its
+  // main stream is the fixed wide lens, so a zoomed-in full-screen view shows this.
+  const teles = {};
 
   async function findSubStreams() {
     const found = {};
     try {
       const known = await (await fetch('/api/streams')).json();
       for (const id of Object.keys(CAMS)) if (known[id + '_sub']) found[id] = id + '_sub';
+      for (const id of Object.keys(CAMS)) if (known[id + '_tele']) teles[id] = id + '_tele';
     } catch (err) {
       console.error('Could not list streams; using main streams:', err);
     }
@@ -515,11 +567,150 @@
     const shown = view === GROUPS.all
       ? Object.keys(CAMS)
       : view.rows.flat().map(e => (typeof e === 'string' ? e : e[0]));
-    const hiRes = MODE === 'full' || (MODE === 'auto' && shown.length === 1);
+    const single = shown.length === 1;
+    const hiRes = MODE === 'full' || (MODE === 'auto' && single);
     for (const id of Object.keys(CAMS)) {
-      feeds[id].set(!shown.includes(id) ? null : hiRes ? id : (subs[id] || id));
+      const z = ptzCams[id] && ptzCams[id].zoom;
+      const zoomedIn = single && teles[id] && z && z.pos > z.min;
+      feeds[id].set(!shown.includes(id) ? null : zoomedIn ? teles[id] : hiRes ? id : (subs[id] || id));
     }
   }
+
+  // ---------- Pan / tilt / zoom ----------
+  // A small relay on the Pi (pi/ptz_relay.py, port 1985) drives the cameras, so
+  // the page never holds camera passwords. Controls appear on a full-screen
+  // camera the relay can move: hold a direction (or the arrow keys) to pan and
+  // tilt; use the slider (or the mouse wheel) to zoom.
+  const PTZ_URL = `${location.protocol}//${location.hostname}:1985`;
+  const PTZ_RESEND_MS = 400; // re-sent while held; the relay stops a move that goes quiet
+  const ZOOM_SEND_MS = 250;  // zoom is sent once the slider settles this long
+  const DPAD = [['LeftUp', '\u25E4'], ['Up', '\u25B2'], ['RightUp', '\u25E5'],
+                ['Left', '\u25C0'], null, ['Right', '\u25B6'],
+                ['LeftDown', '\u25E3'], ['Down', '\u25BC'], ['RightDown', '\u25E2']];
+  const ARROWS = { ArrowLeft: 'x', ArrowRight: 'x', ArrowUp: 'y', ArrowDown: 'y' };
+
+  const ptzEl = document.getElementById('ptz');
+  const zoomEl = document.getElementById('zoom');
+  const dpadEl = document.getElementById('dpad');
+  let ptzCams = {};  // name -> { zoom: { min, max, pos } }, cameras the relay can move
+  let ptzCam = null; // camera the controls are for right now
+  let move = null;   // { cam, op, timer } while a direction is held
+  let zoomSendTimer = null;
+  const heldKeys = new Set();
+
+  function ptzPost(cam, action, body) {
+    // text/plain avoids a CORS preflight; the relay parses the JSON anyway
+    return fetch(`${PTZ_URL}/cam/${cam}/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify(body || {})
+    }).then(async r => {
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+      return r.json();
+    }).catch(err => console.error(`PTZ ${action} on ${cam} failed:`, err));
+  }
+
+  // Pan faster when zoomed out, slower when zoomed in
+  const panSpeed = () => Math.round(8 + 32 * (1 - zoomEl.value / 1000));
+
+  function startMove(op) {
+    if (!ptzCam || (move && move.op === op)) return;
+    if (move && move.cam === ptzCam) clearInterval(move.timer); // change direction without stopping
+    else stopMove();
+    const cam = ptzCam;
+    const send = () => ptzPost(cam, 'move', { op, speed: panSpeed() });
+    move = { cam, op, timer: setInterval(send, PTZ_RESEND_MS) };
+    send();
+    showHeld();
+  }
+
+  function stopMove() {
+    if (!move) return;
+    clearInterval(move.timer);
+    ptzPost(move.cam, 'stop');
+    move = null;
+    showHeld();
+  }
+
+  function showHeld() {
+    for (const b of dpadEl.children) b.classList.toggle('held', !!move && b.dataset.op === move.op);
+  }
+
+  for (const entry of DPAD) {
+    const b = document.createElement(entry ? 'button' : 'span');
+    if (entry) {
+      const [op, symbol] = entry;
+      b.dataset.op = op;
+      b.textContent = symbol;
+      b.title = op.replace(/(?=[A-Z])(?!^)/, ' + ');
+      b.addEventListener('pointerdown', (e) => { b.setPointerCapture(e.pointerId); startMove(op); });
+      for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(ev, stopMove);
+    }
+    dpadEl.appendChild(b);
+  }
+
+  // Arrow keys, combinable into diagonals
+  function keysChanged() {
+    const x = heldKeys.has('ArrowLeft') ? 'Left' : heldKeys.has('ArrowRight') ? 'Right' : '';
+    const y = heldKeys.has('ArrowUp') ? 'Up' : heldKeys.has('ArrowDown') ? 'Down' : '';
+    if (x + y) startMove(x + y); else stopMove();
+  }
+  window.addEventListener('keydown', (e) => {
+    if (!ptzCam || !ARROWS[e.key]) return;
+    e.preventDefault();
+    heldKeys.add(e.key);
+    keysChanged();
+  });
+  window.addEventListener('keyup', (e) => {
+    if (!heldKeys.delete(e.key)) return;
+    keysChanged();
+  });
+  window.addEventListener('blur', () => { heldKeys.clear(); stopMove(); });
+
+  // Zoom: slider position 0-1000 maps onto the camera's own zoom range
+  function sendZoomSoon() {
+    const cam = ptzCam;
+    const z = cam && ptzCams[cam].zoom;
+    if (!z) return;
+    clearTimeout(zoomSendTimer);
+    zoomSendTimer = setTimeout(() => {
+      z.pos = Math.round(z.min + (z.max - z.min) * zoomEl.value / 1000);
+      ptzPost(cam, 'zoom', { pos: z.pos });
+      syncStreams(); // a zooming second lens may need its own stream
+    }, ZOOM_SEND_MS);
+  }
+  function showZoom(z) {
+    zoomEl.value = z.max > z.min ? Math.round(1000 * (z.pos - z.min) / (z.max - z.min)) : 0;
+  }
+  zoomEl.addEventListener('input', sendZoomSoon);
+  window.addEventListener('wheel', (e) => {
+    if (!ptzCam || e.target.closest('nav')) return;
+    zoomEl.value = +zoomEl.value + (e.deltaY < 0 ? 50 : -50);
+    sendZoomSoon();
+  }, { passive: true });
+
+  // Show the controls when a camera the relay can move is full screen
+  function updatePtz() {
+    const name = currentViewName();
+    const cam = CAMS[name] && ptzCams[name] ? name : null;
+    if (cam === ptzCam) return;
+    heldKeys.clear();
+    stopMove();
+    ptzCam = cam;
+    ptzEl.classList.toggle('on', !!cam);
+    if (!cam) return;
+    showZoom(ptzCams[cam].zoom);
+    // The camera may have been zoomed elsewhere (e.g. the Reolink app)
+    fetch(`${PTZ_URL}/cam/${cam}/zoom`).then(r => r.json()).then(z => {
+      if (ptzCam === cam && typeof z.pos === 'number') { ptzCams[cam].zoom = z; showZoom(z); syncStreams(); }
+    }).catch(() => {});
+  }
+
+  fetch(`${PTZ_URL}/cams`).then(r => r.json()).then(cams => {
+    ptzCams = cams;
+    ptzCam = null;
+    updatePtz();
+  }).catch(() => console.info('PTZ relay not reachable; pan/tilt/zoom controls disabled'));
 
   applyView();
   findSubStreams().then(found => { subs = found; syncStreams(); });
