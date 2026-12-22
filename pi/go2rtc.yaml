@@ -1,0 +1,24 @@
+# Backup of the Pi's /etc/go2rtc.yaml with the camera logins replaced by
+# placeholders (this repo is public). To restore, fill in CAMERA_USER and
+# CAMERA_PASSWORD (URL-encode any special characters), copy it to
+# /etc/go2rtc.yaml and run: sudo systemctl restart go2rtc
+api:
+  listen: ":1984"
+  static_dir: "/usr/local/bin/www"
+
+streams:
+  side: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.85:554/h264Preview_01_main
+  side_sub: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.85:554/h264Preview_01_sub
+  side_tele: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.85:554/h264Preview_02_main
+  front: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.71:554/h264Preview_01_main
+  front_sub: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.71:554/h264Preview_01_sub
+  front_tele: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.71:554/h264Preview_02_main
+  garage: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.64:554/h264Preview_01_main
+  garage_sub: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.64:554/h264Preview_01_sub
+  garageOut: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.32:554/h264Preview_01_main
+  garageOut_sub: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.32:554/h264Preview_01_sub
+  doorbell: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.235:554/h264Preview_01_main
+  doorbell_sub: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.235:554/h264Preview_01_sub
+  back: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.21:554/h264Preview_01_main
+  back_sub: rtsp://CAMERA_USER:CAMERA_PASSWORD@192.168.0.21:554/h264Preview_01_sub
+
